@@ -2,9 +2,52 @@ name: hiwkaw-production
 
 secrets:
   metrics_token:
-    file: ${METRICS_TOKEN_FILE:?Set METRICS_TOKEN_FILE to a deployment secret file}
+    file: ${METRICS_TOKEN_FILE:-deploy/secrets/metrics-token}
 
 services:
+  mongo:
+    image: mongo:7.0.14-jammy
+    hostname: mongo
+    restart: unless-stopped
+    # Auth plus a single-node replica set. The transactional outbox needs
+    # multi-document transactions, which a standalone mongod cannot provide.
+    # The keyfile stays on a named volume and is created once. Nothing is
+    # published on the host.
+    entrypoint:
+      - bash
+      - -eu
+      - -c
+      - |
+        keyfile=/data/configdb/keyfile
+        mkdir -p /data/configdb
+        if [ ! -s "$$keyfile" ]; then
+          head -c 48 /dev/urandom | base64 > "$$keyfile"
+        fi
+        chmod 400 "$$keyfile"
+        chown mongodb:mongodb "$$keyfile"
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile "$$keyfile" --auth
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?Set MONGO_INITDB_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD}
+    volumes:
+      - mongo-data:/data/db
+      - mongo-key:/data/configdb
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          mongosh --quiet \
+            --username "$$MONGO_INITDB_ROOT_USERNAME" \
+            --password "$$MONGO_INITDB_ROOT_PASSWORD" \
+            --authenticationDatabase admin \
+            --eval 'try { if (db.hello().isWritablePrimary) { quit(0); } } catch (e) {} try { rs.status(); } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "mongo:27017"}]}); } quit(1);'
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+    networks:
+      - private
+
   redis:
     image: redis:7.4.2-alpine
     restart: unless-stopped
@@ -24,6 +67,7 @@ services:
       - ALL
 
   prometheus:
+    profiles: ["monitoring"]
     image: prom/prometheus:v2.55.1
     restart: unless-stopped
     command:
@@ -47,6 +91,7 @@ services:
       - ALL
 
   grafana:
+    profiles: ["monitoring"]
     image: grafana/grafana:11.4.0
     restart: unless-stopped
     ports:
@@ -55,7 +100,7 @@ services:
       - "3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
@@ -72,6 +117,7 @@ services:
       - ALL
 
   alertmanager:
+    profiles: ["monitoring"]
     image: prom/alertmanager:v0.27.0
     restart: unless-stopped
     command:
@@ -81,7 +127,7 @@ services:
     expose:
       - "9093"
     environment:
-      ALERTMANAGER_WEBHOOK_URL: ${ALERTMANAGER_WEBHOOK_URL:?Set ALERTMANAGER_WEBHOOK_URL}
+      ALERTMANAGER_WEBHOOK_URL: ${ALERTMANAGER_WEBHOOK_URL:-}
     volumes:
       - alertmanager-data:/alertmanager
       - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
@@ -95,16 +141,18 @@ services:
   backend:
     image: ${BACKEND_IMAGE:?Set BACKEND_IMAGE to an immutable GHCR image tag or digest}
     pull_policy: always
-    # Dokploy creates .env beside this Compose file; CI may override the path.
+    # ~/hiwkaw/.env beside this file. CI may point BACKEND_ENV_FILE elsewhere.
     env_file:
       - ${BACKEND_ENV_FILE:-.env}
     restart: unless-stopped
     init: true
-    expose:
-      - "8000"
+    ports:
+      - "127.0.0.1:8000:8000"
     networks:
       - private
     depends_on:
+      mongo:
+        condition: service_healthy
       redis:
         condition: service_healthy
     security_opt:
@@ -143,6 +191,8 @@ services:
     networks:
       - private
     depends_on:
+      mongo:
+        condition: service_healthy
       redis:
         condition: service_healthy
     security_opt:
@@ -183,6 +233,8 @@ services:
     networks:
       - private
     depends_on:
+      mongo:
+        condition: service_healthy
       redis:
         condition: service_healthy
     security_opt:
@@ -200,6 +252,8 @@ networks:
     driver: bridge
 
 volumes:
+  mongo-data:
+  mongo-key:
   redis-data:
   prometheus-data:
   grafana-data:

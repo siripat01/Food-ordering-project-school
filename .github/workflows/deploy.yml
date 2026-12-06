@@ -1,0 +1,123 @@
+name: Deploy production
+
+on:
+  workflow_run:
+    workflows: ["CI and image publish"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to VPS
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.repository == 'siripat01/Food-ordering-project-school' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Download published image reference
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-image-ref
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Join tailnet
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Copy Compose file and deploy the published digest
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          image_ref="$(tr -d '[:space:]' < backend-image-ref.txt)"
+          case "$image_ref" in
+            ghcr.io/*@sha256:*) ;;
+            *)
+              echo "Refusing to deploy an unpinned image reference" >&2
+              exit 1
+              ;;
+          esac
+          install -m 700 -d "${HOME}/.ssh"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "${HOME}/.ssh/known_hosts"
+          chmod 600 "${HOME}/.ssh/known_hosts"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "${HOME}/.ssh/deploy_key"
+          chmod 600 "${HOME}/.ssh/deploy_key"
+          ssh_opts=(
+            -i "${HOME}/.ssh/deploy_key"
+            -o UserKnownHostsFile="${HOME}/.ssh/known_hosts"
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+          )
+          target="${DEPLOY_USER}@${DEPLOY_HOST}"
+          ssh "${ssh_opts[@]}" "$target" "mkdir -p ~/hiwkaw && chmod 700 ~/hiwkaw"
+          scp "${ssh_opts[@]}" compose.prod.yaml "${target}:~/hiwkaw/compose.prod.yaml"
+          printf '%s' "$GHCR_TOKEN" | ssh "${ssh_opts[@]}" "$target" \
+            "docker login ghcr.io --username '${GHCR_ACTOR}' --password-stdin"
+          ssh "${ssh_opts[@]}" "$target" bash -s -- "$image_ref" <<'EOF'
+          set -euo pipefail
+          umask 077
+          image_ref="$1"
+          cd "${HOME}/hiwkaw"
+          if [ ! -f .env ]; then
+            echo "Missing ~/hiwkaw/.env" >&2
+            exit 1
+          fi
+          chmod 600 .env
+          previous=""
+          container_id="$(docker compose --file compose.prod.yaml ps --quiet backend 2>/dev/null | head -n 1 || true)"
+          if [ -n "$container_id" ]; then
+            previous="$(docker inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$container_id" 2>/dev/null || true)"
+          fi
+          if [ -z "$previous" ]; then
+            previous="$(grep -E '^BACKEND_IMAGE=' .env | head -n 1 | cut -d= -f2- || true)"
+          fi
+          if [ -n "$previous" ]; then
+            printf '%s\n' "$previous" > previous-backend-digest
+            chmod 600 previous-backend-digest
+          fi
+          tmp="$(mktemp)"
+          grep -v -E '^BACKEND_IMAGE=' .env > "$tmp" || true
+          printf 'BACKEND_IMAGE=%s\n' "$image_ref" >> "$tmp"
+          chmod 600 "$tmp"
+          mv "$tmp" .env
+          docker compose --file compose.prod.yaml pull
+          docker compose --file compose.prod.yaml up -d
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:8000/api/v1/health/live; then
+              echo
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Backend liveness check failed" >&2
+          exit 1
+          EOF

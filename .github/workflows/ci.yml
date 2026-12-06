@@ -123,10 +123,20 @@ jobs:
           printf '%s\n' 'ci-placeholder-metrics-token' > .metrics-token.ci
           BACKEND_IMAGE='ghcr.io/example/hiwkaw-backend:sha-ci' \
             BACKEND_ENV_FILE='.env.ci' \
+            MONGO_INITDB_ROOT_USERNAME='ci-mongo' \
+            MONGO_INITDB_ROOT_PASSWORD='ci-mongo-password' \
             METRICS_TOKEN_FILE='.metrics-token.ci' \
             GRAFANA_ADMIN_PASSWORD='ci-grafana-password' \
             ALERTMANAGER_WEBHOOK_URL='https://example.invalid/alerts' \
             docker compose --file compose.prod.yaml config --quiet
+          BACKEND_IMAGE='ghcr.io/example/hiwkaw-backend:sha-ci' \
+            BACKEND_ENV_FILE='.env.ci' \
+            MONGO_INITDB_ROOT_USERNAME='ci-mongo' \
+            MONGO_INITDB_ROOT_PASSWORD='ci-mongo-password' \
+            METRICS_TOKEN_FILE='.metrics-token.ci' \
+            GRAFANA_ADMIN_PASSWORD='ci-grafana-password' \
+            ALERTMANAGER_WEBHOOK_URL='https://example.invalid/alerts' \
+            docker compose --file compose.prod.yaml --profile monitoring config --quiet
 
   backend-image:
     name: Publish backend image
@@ -136,6 +146,7 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: read
       packages: write
     steps:
@@ -181,7 +192,17 @@ jobs:
       - name: Record immutable deployment reference
         shell: bash
         run: |
+          ref="${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}"
           echo "### Backend container" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "$ref" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$ref" > backend-image-ref.txt
+      - name: Upload immutable image reference
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-image-ref
+          path: backend-image-ref.txt
+          retention-days: 1
+          if-no-files-found: error

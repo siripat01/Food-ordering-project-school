@@ -264,18 +264,19 @@ The backend tests cover missing configuration, JWT secret strength, 401/403 RBAC
 2. Store all production values in the deployment platform's secret manager; do not create a committed `.env`.
 3. Use HTTPS URLs, set `APP_ENV=production` and `COOKIE_SECURE=true`, and configure an exact CORS allowlist.
 4. Register the exact LINE callback and webhook URLs under the production domain.
-5. Deploy MongoDB separately or use a managed provider with least-privilege network and database access.
-6. Let GitHub Actions run the quality checks and publish the backend image to GHCR. The image job runs in parallel with the checks to shorten feedback time.
-7. Copy the immutable image reference from the GitHub Actions summary into Dokploy's `BACKEND_IMAGE` Compose Environment, then redeploy without publishing port `8000`.
+5. Run MongoDB as the single-node replica set in [`compose.prod.yaml`](compose.prod.yaml). `MONGODB_URI` must include `replicaSet=rs0` and `authSource=admin`.
+6. Let GitHub Actions run the quality checks and publish the backend image to GHCR. A successful push to `main` then deploys that digest to the VPS. See [`deploy/README.md`](deploy/README.md).
+7. Keep the backend bound to `127.0.0.1:8000` on the VPS. Public traffic uses the existing Cloudflare Tunnel. Do not publish MongoDB, Redis, or the API on a public interface.
 8. Deploy `apps/frontend` through Vercel with `NEXT_PUBLIC_API_URL` pointing at the stable API hostname.
 9. Gate traffic on `/api/v1/health/ready` and provision the first admin explicitly after that user completes LINE Login; never accept a role from a browser, OAuth claim, or LLM argument.
 
 Production deployment files:
 
-- [`compose.prod.yaml`](compose.prod.yaml) — backend, worker, dispatcher, and Redis for Dokploy; no frontend, local MongoDB, or backend host port
-- [`deploy/backend.env.example`](deploy/backend.env.example) — placeholder-only Dokploy runtime configuration reference
-- [`deploy/compose.env.example`](deploy/compose.env.example) — placeholder immutable image reference
-- [Operations Runbook](docs/operations-runbook.md#image-publication) — GHCR, Dokploy, Vercel, rollout, and rollback procedure
+- [`compose.prod.yaml`](compose.prod.yaml) — MongoDB, Redis, backend, worker, and dispatcher for the VPS. Monitoring is optional. The frontend is not included. The backend port is `127.0.0.1:8000`.
+- [`deploy/README.md`](deploy/README.md) — VPS setup, backup, rollback, GitHub secrets, and the Tailscale ACL
+- [`deploy/backend.env.example`](deploy/backend.env.example) — placeholder-only runtime configuration reference
+- [`deploy/compose.env.example`](deploy/compose.env.example) — placeholder image and MongoDB init names
+- [Operations Runbook](docs/operations-runbook.md#image-publication) — GHCR, VPS, Vercel, rollout, and rollback procedure
 
 ## Demo placeholders
 
@@ -300,7 +301,7 @@ Production deployment files:
 - OAuth/webhook behavior requires real LINE sandbox credentials for end-to-end verification.
 - Redis stores only token/session state and a SHA-256 digest of each refresh token, never raw refresh tokens. Access tokens and refresh tokens are rotated/revoked through Redis-backed session state.
 - LiteLLM response caching is local to one process and intentionally disabled for customer-agent calls.
-- SSE fan-out is process-local; a multi-replica deployment requires a shared event transport or single-replica queue affinity.
+- Staff SSE clients stay attached to the API process. Committed order updates are published on Redis so the worker and the API reach the same live queue. This deployment runs one API replica.
 - The copied frontend history is not yet merged into the backend repository's commit graph; the original frontend repository is retained outside this monorepo working tree until a history-preserving merge is explicitly authorized.
 
 ## Roadmap

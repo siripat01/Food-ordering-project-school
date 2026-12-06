@@ -34,7 +34,7 @@ Startup fails intentionally when required values are missing, either required se
 
 ## Image publication
 
-Pull requests run backend, frontend, and local-container gates but never publish an image. A push to `main`, a `v*.*.*` tag, or an explicitly dispatched workflow publishes the backend to GHCR only after all gates pass. The frontend remains a Vercel build rooted at `apps/frontend`.
+Pull requests run backend, frontend, and local-container gates but never publish an image. A push to `main`, a `v*.*.*` tag, or an explicitly dispatched workflow publishes the backend to GHCR in parallel with those gates. The deploy workflow runs only after the gates and the publication both succeed. The frontend remains a Vercel build rooted at `apps/frontend`.
 
 The image job publishes Linux AMD64 and ARM64 manifests with OCI metadata, provenance, and an SBOM. Every publication includes an immutable full-commit tag:
 
@@ -50,50 +50,29 @@ ghcr.io/<owner>/<repository>-backend@sha256:<digest>
 
 Use the digest in production when practical. The mutable `main` tag is for inspection and must not be the recorded rollback boundary. SemVer tags are also emitted for Git tags matching `v*.*.*`.
 
-If the GHCR package is private, configure Dokploy with a dedicated read-only package credential. Never use a developer password or a token with write/delete package scopes.
+If the GHCR package is private, the deploy job logs in on the VPS with the workflow's short-lived read-only `GITHUB_TOKEN`. Never use a developer password or a token with write/delete package scopes.
 
 References: [GitHub container publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images) and [GHCR authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 
-## Dokploy deployment
+## VPS deployment
 
-Production uses [`compose.prod.yaml`](../compose.prod.yaml). It contains Redis,
-the backend, the Taskiq worker, and the outbox dispatcher. MongoDB is external
-and the frontend is deployed by Vercel. The backend has no published host port;
-Dokploy's Domains/Traefik integration routes the public API hostname to the
-backend service on port `8000`.
+Production uses [`compose.prod.yaml`](../compose.prod.yaml) on the Tailscale-only VPS. The default project runs MongoDB as a single-node replica set, Redis, the backend, the Taskiq worker, and the outbox dispatcher. The frontend stays on Vercel. The backend is published only as `127.0.0.1:8000` so the existing Cloudflare Tunnel can reach it. MongoDB and Redis are not published on the host. Prometheus, Grafana, and Alertmanager start only with the `monitoring` profile.
 
-Configure the Dokploy Compose service with:
+A successful push to `main` runs [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) after this workflow succeeds. That job pins `BACKEND_IMAGE` to the published `ghcr.io/<image>@sha256:<digest>` reference, writes the previous reference to `~/hiwkaw/previous-backend-digest`, and fails if liveness does not recover. Setup, backup, restore, rollback, GitHub secrets, and the Tailscale ACL are in [`deploy/README.md`](../deploy/README.md).
 
-1. Compose path: `compose.prod.yaml`.
-2. The production branch used by the repository.
-3. Keep the repository connection for Compose source synchronization, but disable direct Git push Auto Deploy for this service. The image digest is updated manually after GitHub Actions publishes it.
-4. A Dokploy Domain targeting service `backend` and container port `8000`.
-5. The complete runtime environment in Dokploy's Compose Environment. The
-   `BACKEND_IMAGE` value must be an immutable GHCR digest, and the same
-   environment is loaded by `backend`, `worker`, and `dispatcher` through
-   `.env`.
-
-After a successful image publication run, copy the full immutable image
-reference from the `Backend container` job summary into Dokploy's
-`BACKEND_IMAGE` Compose Environment and redeploy the Compose service. Do not
-copy only the digest; the value must include the GHCR image name and the
-`@sha256:` prefix.
-
-If GHCR is private, configure a read-only GHCR registry credential in Dokploy.
 Do not commit a populated `.env`, `deploy/backend.env`, or registry token.
 
-Validate the Compose model locally with a test environment file without
-printing secret values:
+Validate the Compose model locally without printing secret values:
 
 ```bash
 BACKEND_IMAGE='ghcr.io/example/hiwkaw-backend@sha256:<digest>' \
 BACKEND_ENV_FILE='.env.ci' \
+MONGO_INITDB_ROOT_USERNAME='example' \
+MONGO_INITDB_ROOT_PASSWORD='example' \
 docker compose --file compose.prod.yaml config --quiet
 ```
 
-The image publication job runs in parallel with the backend, frontend, and
-container checks. Only deploy an image reference from a run whose required
-checks have passed.
+The image publication job runs in parallel with the backend, frontend, and container checks. The deploy workflow runs only after the whole workflow succeeds, so a failed check does not deploy.
 
 ## Vercel frontend
 
@@ -118,7 +97,7 @@ curl --fail https://api.example.com/api/v1/health/ready
 
 The frontend and API should be smoke-tested through their public ingress after deployment. OpenAPI `/docs` is intentionally disabled in production.
 
-The staff stream uses `text/event-stream`. Disable proxy buffering for `/api/v1/staff/orders/stream`, preserve long-lived connections, and set an idle timeout longer than `SSE_HEARTBEAT_SECONDS`. SSE fan-out is process-local; keep one backend replica for this portfolio deployment unless a shared event transport is deliberately introduced.
+The staff stream uses `text/event-stream`. Disable proxy buffering for `/api/v1/staff/orders/stream`, preserve long-lived connections, and set an idle timeout longer than `SSE_HEARTBEAT_SECONDS`. SSE clients stay on the API process. Committed order updates are published on Redis, and the API fans them out, so a worker or LINE-driven write reaches the open stream. This deployment runs one API replica.
 
 ## Background job runtimes
 
@@ -126,14 +105,13 @@ The deployment runs three backend processes from the same image:
 
 | Service | Command | Notes |
 | --- | --- | --- |
-| `backend` | `uvicorn app.main:app` (image default) | Only service exposed through the Dokploy Domain |
+| `backend` | `uvicorn app.main:app` (image default) | Published only on the host loopback `127.0.0.1:8000` |
 | `worker` | `taskiq worker app.core.taskiq:broker` | No published or exposed ports |
 | `dispatcher` | `python -m app.jobs.dispatcher` | Run one replica; claims are atomic so extras are safe but useless |
 
-All three share Dokploy's Compose Environment through `.env`; do not duplicate
-secrets per service.
+All three share `~/hiwkaw/.env`; do not duplicate secrets per service.
 
-`MONGODB_URI` must point at a replica set (MongoDB Atlas already is one).
+`MONGODB_URI` must point at the Compose replica set (`mongo:27017`, `replicaSet=rs0`, `authSource=admin`).
 Without it the transactional outbox falls back to a non-atomic dual write and
 logs `mongodb_transactions_unavailable` at startup. Treat that warning in
 production as a configuration defect.
@@ -165,22 +143,16 @@ See the [Observability Runbook](observability.md) for the metric list and redact
 
 ## Private monitoring access
 
-The production Compose stack keeps Prometheus, Grafana, and Alertmanager on
-the private Docker network. Grafana is bound only to the Dokploy host's
-Tailscale IPv4 address using `GRAFANA_BIND_ADDRESS`; Prometheus and
-Alertmanager have no published ports. To inspect the dashboards, connect
-through Tailscale/VPN and open `http://<tailscale-ip>:3000`. Use the
-deployment-managed Grafana credentials; do not expose Grafana or `/metrics`
-through the public API domain.
+Prometheus, Grafana, and Alertmanager are not part of the default `up`. Start them with the `monitoring` profile. They stay on the private Docker network. Grafana is bound only to `GRAFANA_BIND_ADDRESS` (`127.0.0.1` unless set to a Tailscale address). Prometheus and Alertmanager have no published ports. Do not expose Grafana or `/metrics` through the public API domain.
 
 ## Deployment sequence
 
 1. Back up MongoDB and verify restore instructions.
 2. Run the complete CI boundary against the exact revision.
 3. Select the immutable backend digest produced by the successful CI run.
-4. Apply backend, Compose, Dokploy Domain, and Vercel environment configuration.
-5. Let Dokploy pull and start the backend, worker, and dispatcher without publishing the backend port.
-6. Wait for readiness through the public Dokploy Domain and inspect startup logs.
+4. Apply the VPS `.env`, Compose file, and Vercel environment configuration. Do not change DNS.
+5. Let the production deploy job pull and start MongoDB, Redis, the backend, worker, and dispatcher. The backend listens only on `127.0.0.1:8000`.
+6. Wait for liveness on the VPS and readiness through the public tunnel, then inspect startup logs.
 7. Deploy the frontend from `apps/frontend` on Vercel with the correct public API build variable.
 8. Connect through Tailscale/VPN and confirm Grafana loads the provisioned dashboards and Prometheus reports healthy API, worker, and dispatcher targets.
 9. Smoke-test public products, login if enabled, an isolated test order, staff transition, logs, and metrics. Confirm the test order's outbox event reaches `sent` and the worker logged the matching task.
@@ -225,8 +197,7 @@ Application rollback should be image-based:
 5. Do not automatically roll back database documents written in the new schema; the dual-read design is intended to keep them readable.
 6. If data restoration is required, stop writes and use the provider's reviewed restore procedure. Do not improvise destructive MongoDB commands.
 
-Apply an image rollback by setting `BACKEND_IMAGE` to the previous known-good
-digest in Dokploy's Compose Environment, then redeploying the Compose service.
+Apply an image rollback by pinning `BACKEND_IMAGE` to the reference in `~/hiwkaw/previous-backend-digest`, then running `docker compose up -d` again. The exact commands are in [`deploy/README.md`](../deploy/README.md#rollback).
 
 ## Common startup failures
 
@@ -257,6 +228,6 @@ digest in Dokploy's Compose Environment, then redeploying the Compose service.
 - The post-LiteLLM backend and frontend images passed an isolated local Docker Compose rebuild and smoke test on 2026-08-22.
 - GitHub Actions backend, frontend, and container jobs passed for Phase 3 commit `e5bd195` on 2026-08-23.
 - LINE OAuth and webhook behavior still require a real sandbox end-to-end test.
-- Metrics and SSE fan-out remain process-local. Agent memory, confirmations, rate limits, and authentication session state are Redis-backed.
+- SSE clients stay on the API process; order events cross processes through Redis. Agent memory, confirmations, rate limits, and authentication session state are Redis-backed.
 - LINE assistant replies and order notifications now require a running Taskiq worker; the API only enqueues them.
 - The transactional outbox requires a MongoDB replica set. A standalone deployment degrades to a documented non-atomic fallback and is not production-suitable.
