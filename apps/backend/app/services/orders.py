@@ -319,7 +319,7 @@ class OrderService:
             },
         )
         if self.updates:
-            self.updates.publish(order)
+            await self.updates.publish(order)
         return order, True
 
     async def get(self, order_id: str) -> OrderResponse:
@@ -422,7 +422,7 @@ class OrderService:
                 },
             )
             if self.updates:
-                self.updates.publish(order)
+                await self.updates.publish(order)
             return order
         existing = await self.db.orders.find_one({"_id": object_id, "userId": user_id})
         if existing is None:
@@ -500,5 +500,5 @@ class OrderService:
             },
         )
         if self.updates:
-            self.updates.publish(order)
+            await self.updates.publish(order)
         return order

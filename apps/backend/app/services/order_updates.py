@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
+
+from redis.asyncio import Redis
+from redis.asyncio.client import PubSub
+from redis.exceptions import RedisError
 
 from app.core.config import Settings
 from app.domain.common import utc_now
 from app.domain.orders import OrderResponse, OrderStatus
 from app.services.users import UserService
+
+logger = logging.getLogger(__name__)
+
+# One channel shared by the API, the Taskiq worker, and the outbox dispatcher.
+ORDER_EVENTS_CHANNEL = "hiwkaw:order-events"
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,23 +134,124 @@ class LineOrderStatusNotifier:
         return [{"type": "text", "text": f"{self.CREATED_MESSAGE}\n{self._reference(order)}"}]
 
 
-class OrderUpdateDispatcher:
-    """Publishes committed order changes to in-process consumers.
+def serialize_order_event(order: OrderResponse) -> str:
+    """Encode a committed order for the Redis live-queue channel."""
 
-    Only work that must stay inside the API process lives here: the SSE fan-out
-    is per-process by nature. Anything that has to survive a crash goes through
-    the transactional outbox instead.
+    return json.dumps(
+        {"name": "order.updated", "order": order.model_dump(mode="json")},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+async def _aclose(pubsub: PubSub) -> None:
+    # redis-py does not annotate PubSub.aclose.
+    closer: Any = pubsub.aclose
+    await closer()
+
+
+def deliver_order_event(broker: OrderEventBroker, payload: str) -> None:
+    """Fan one Redis payload out to the API process's SSE subscribers."""
+
+    try:
+        body = json.loads(payload)
+        order = OrderResponse.model_validate(body["order"])
+    except (KeyError, TypeError, ValueError):
+        logger.warning("order_event_payload_ignored")
+        return
+    broker.publish(order)
+
+
+class OrderUpdateDispatcher:
+    """Publishes committed order changes onto Redis.
+
+    Staff SSE clients are attached to the API process only. Orders created or
+    updated in that process, in the Taskiq worker (including the LINE webhook
+    path), or by a task the outbox dispatcher enqueued all publish here. The
+    API relay subscribes and fans the message out locally. A Redis outage falls
+    back to the in-process broker when this process has one, so an API-originated
+    update is not dropped while the relay is down.
     """
 
     def __init__(
         self,
         *,
-        broker: OrderEventBroker,
+        broker: OrderEventBroker | None = None,
+        redis: Redis | None = None,
     ) -> None:
         self.broker = broker
+        self.redis = redis
 
-    def publish(self, order: OrderResponse) -> None:
-        self.broker.publish(order)
+    async def publish(self, order: OrderResponse) -> None:
+        if self.redis is not None:
+            try:
+                await self.redis.publish(
+                    ORDER_EVENTS_CHANNEL,
+                    serialize_order_event(order),
+                )
+            except RedisError:
+                logger.exception(
+                    "order_event_publish_failed",
+                    extra={"order_id": order.id},
+                )
+            else:
+                return
+        if self.broker is not None:
+            self.broker.publish(order)
+
+
+class OrderEventRelay:
+    """API-side subscriber that copies Redis order events onto the SSE broker."""
+
+    def __init__(self, *, redis: Redis, broker: OrderEventBroker) -> None:
+        self.redis = redis
+        self.broker = broker
+        self._pubsub: PubSub | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        pubsub = self.redis.pubsub()
+        try:
+            await pubsub.subscribe(ORDER_EVENTS_CHANNEL)
+        except BaseException:
+            await _aclose(pubsub)
+            raise
+        self._pubsub = pubsub
+        self._task = asyncio.create_task(self._listen(), name="order-event-relay")
+
+    async def _listen(self) -> None:
+        pubsub = self._pubsub
+        if pubsub is None:
+            return
+        try:
+            while True:
+                message = await pubsub.get_message(
+                    ignore_subscribe_messages=True,
+                    timeout=1.0,
+                )
+                if not message or message.get("type") != "message":
+                    continue
+                raw = message.get("data")
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                if isinstance(raw, str):
+                    deliver_order_event(self.broker, raw)
+        except asyncio.CancelledError:
+            raise
+        except RedisError:
+            logger.exception("order_event_relay_stopped")
+
+    async def stop(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        pubsub = self._pubsub
+        self._pubsub = None
+        if pubsub is not None:
+            await _aclose(pubsub)
 
 
 def heartbeat_payload() -> dict[str, str]:

@@ -4,7 +4,7 @@ import secrets
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.api.dependencies import CurrentUserDependency, get_settings, get_user_service
 from app.core.config import Settings
@@ -12,10 +12,44 @@ from app.core.security import TokenError, TokenType, decode_token
 from app.domain.users import CurrentUser
 from app.integrations.line import LineOAuthClient, LineUpstreamError
 from app.services.auth_sessions import AuthSessionService
-from app.services.oauth import OAuthStateService
+from app.services.oauth import (
+    OAUTH_STATE_COOKIE,
+    OAUTH_STATE_COOKIE_PATH,
+    OAuthStateService,
+    oauth_state_cookie_matches,
+    oauth_state_cookie_value,
+)
 from app.services.users import UserService
 
 router = APIRouter(tags=["authentication"])
+
+
+def _set_oauth_state_cookie(response: Response, settings: Settings, state: str) -> None:
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE,
+        value=oauth_state_cookie_value(state),
+        max_age=settings.oauth_state_ttl_minutes * 60,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path=OAUTH_STATE_COOKIE_PATH,
+    )
+
+
+def _clear_oauth_state_cookie(response: Response, settings: Settings) -> None:
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path=OAUTH_STATE_COOKIE_PATH,
+    )
+
+
+def _oauth_failure(settings: Settings, detail: str, status_code: int) -> JSONResponse:
+    response = JSONResponse(status_code=status_code, content={"detail": detail})
+    _clear_oauth_state_cookie(response, settings)
+    return response
 
 
 @router.get("/auth/line")
@@ -52,7 +86,9 @@ async def start_line_login(
         chat_user_id=chat_user_id,
     )
     oauth_client: LineOAuthClient = request.app.state.line_oauth
-    return RedirectResponse(oauth_client.authorization_url(state=state, nonce=nonce))
+    response = RedirectResponse(oauth_client.authorization_url(state=state, nonce=nonce))
+    _set_oauth_state_cookie(response, settings, state)
+    return response
 
 
 @router.get("/auth/line/callback")
@@ -65,26 +101,34 @@ async def line_login_callback(
     error: str | None = Query(default=None),
 ) -> Response:
     if error:
-        return HTMLResponse("<h2>Authentication was cancelled or denied.</h2>", status_code=400)
+        cancelled = HTMLResponse(
+            "<h2>Authentication was cancelled or denied.</h2>",
+            status_code=400,
+        )
+        _clear_oauth_state_cookie(cancelled, settings)
+        return cancelled
     if not code or not state_token:
-        raise HTTPException(status_code=400, detail="Missing OAuth callback parameters")
+        return _oauth_failure(settings, "Missing OAuth callback parameters", 400)
+    if not oauth_state_cookie_matches(request.cookies.get(OAUTH_STATE_COOKIE), state_token):
+        return _oauth_failure(settings, "Invalid or expired OAuth state", 400)
     oauth_states: OAuthStateService = request.app.state.oauth_states
     state_data = await oauth_states.consume(state_token)
     if not state_data:
-        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+        return _oauth_failure(settings, "Invalid or expired OAuth state", 400)
 
     try:
         claims = await request.app.state.line_oauth.exchange_and_verify(
             code=code, nonce=state_data["nonce"]
         )
-    except LineUpstreamError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="LINE authentication could not be completed",
-        ) from exc
+    except LineUpstreamError:
+        return _oauth_failure(
+            settings,
+            "LINE authentication could not be completed",
+            status.HTTP_502_BAD_GATEWAY,
+        )
 
     if state_data.get("origin") == "chat" and state_data.get("chatUserId") != claims.get("sub"):
-        raise HTTPException(status_code=400, detail="LINE identity does not match chat login")
+        return _oauth_failure(settings, "LINE identity does not match chat login", 400)
 
     user = await users.upsert_line_user(
         line_user_id=str(claims["sub"]),
@@ -99,15 +143,17 @@ async def line_login_callback(
                 line_user_id=chat_user_id,
                 text="เข้าสู่ระบบสำเร็จ กลับไปที่แชตเพื่อสั่งอาหารได้เลยครับ",
             )
-        return HTMLResponse("<h2>Login successful. You can return to LINE.</h2>")
+        chat_page = HTMLResponse("<h2>Login successful. You can return to LINE.</h2>")
+        _clear_oauth_state_cookie(chat_page, settings)
+        return chat_page
 
     sessions: AuthSessionService = request.app.state.auth_sessions
     access_token, refresh_token = await sessions.issue(user.id)
-    response = RedirectResponse(
+    redirect = RedirectResponse(
         url=f"{str(settings.frontend_url).rstrip('/')}/callback",
         status_code=status.HTTP_302_FOUND,
     )
-    response.set_cookie(
+    redirect.set_cookie(
         key="access_token",
         value=access_token,
         max_age=settings.access_token_ttl_minutes * 60,
@@ -116,7 +162,7 @@ async def line_login_callback(
         samesite="lax",
         path="/",
     )
-    response.set_cookie(
+    redirect.set_cookie(
         key="refresh_token",
         value=refresh_token,
         max_age=settings.refresh_token_ttl_days * 24 * 60 * 60,
@@ -125,7 +171,8 @@ async def line_login_callback(
         samesite="lax",
         path="/api/v1/auth",
     )
-    return response
+    _clear_oauth_state_cookie(redirect, settings)
+    return redirect
 
 
 @router.post("/auth/refresh", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)

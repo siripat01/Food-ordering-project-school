@@ -94,9 +94,10 @@ Remaining external/operational work: rotate the historically exposed MongoDB cre
 
 - GitHub Actions runs backend, frontend, and local-container gates for pull requests without publishing packages.
 - `main`, `v*.*.*`, and manually dispatched runs publish the backend to GHCR with immutable full-commit tags, multi-architecture manifests, provenance, and SBOM metadata. The image publication job runs independently from the quality checks so the digest is available sooner; deploy only references from runs whose required checks passed.
-- `compose.prod.yaml` pulls a caller-selected immutable backend reference on a private Docker network. Dokploy exposes the backend through its Domains/Traefik integration; the stack does not run the Vercel frontend or local MongoDB and does not publish backend port 8000.
+- `compose.prod.yaml` runs MongoDB (single-node replica set), Redis, the backend, the worker, and the dispatcher on the owner's Tailscale-only VPS. The backend is published only on `127.0.0.1:8000` for the existing Cloudflare Tunnel. Monitoring is a Compose profile. The frontend stays on Vercel.
+- A successful push to `main` on this repository deploys that digest through `.github/workflows/deploy.yml` after the `production` environment check. See `deploy/README.md`.
 - Vercel builds `apps/frontend` separately with the production `NEXT_PUBLIC_API_URL`.
-- Dokploy production values live in the Compose Environment. The `deploy/*.example` files are placeholder-only references and must not contain populated credentials.
+- Production values live in the untracked VPS `.env`. The `deploy/*.example` files are placeholder-only references and must not contain populated credentials.
 
 ## LLM provider note
 

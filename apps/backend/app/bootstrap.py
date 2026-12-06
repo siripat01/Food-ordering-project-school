@@ -21,6 +21,7 @@ from app.services.oauth import OAuthStateService
 from app.services.order_updates import (
     LineOrderStatusNotifier,
     OrderEventBroker,
+    OrderEventRelay,
     OrderUpdateDispatcher,
 )
 from app.services.order_workflow import OrderWorkflowService
@@ -51,6 +52,7 @@ class ApiServices:
     products: ProductService
     order_events: OrderEventBroker
     order_updates: OrderUpdateDispatcher
+    order_relay: OrderEventRelay
     outbox: OutboxService
     orders: OrderService
     oauth_states: OAuthStateService
@@ -138,7 +140,8 @@ async def build_api_services(
         auth_sessions = AuthSessionService(redis.client, settings)
         products = ProductService(db)
         order_events = OrderEventBroker(queue_size=settings.sse_subscriber_queue_size)
-        order_updates = OrderUpdateDispatcher(broker=order_events)
+        order_updates = OrderUpdateDispatcher(broker=order_events, redis=redis.client)
+        order_relay = OrderEventRelay(redis=redis.client, broker=order_events)
         outbox = OutboxService(OutboxRepository(db))
         orders = OrderService(
             db,
@@ -159,6 +162,7 @@ async def build_api_services(
             products=products,
             order_events=order_events,
             order_updates=order_updates,
+            order_relay=order_relay,
             outbox=outbox,
             orders=orders,
             oauth_states=oauth_states,
@@ -176,6 +180,7 @@ async def build_api_services(
 async def close_api_services(services: ApiServices) -> None:
     """Close resources owned by one FastAPI process."""
 
+    await services.order_relay.stop()
     await services.line_bot.close()
     await services.http_client.aclose()
     await services.redis.close()
@@ -206,11 +211,13 @@ async def build_worker_services(
         products = ProductService(db)
         outbox = OutboxService(OutboxRepository(db))
         idempotency = IdempotencyService(db)
-        # Worker-side writes still need the outbox, but SSE fan-out belongs to the
-        # API process and is intentionally not constructed here.
+        # The worker has no SSE clients. Publishing on Redis lets the API process
+        # fan the same committed order out to staff subscribers.
+        order_updates = OrderUpdateDispatcher(redis=redis.client)
         orders = OrderService(
             db,
             metrics=resolved_metrics,
+            updates=order_updates,
             outbox=outbox,
         )
         notifier = LineOrderStatusNotifier(settings=settings, users=users)

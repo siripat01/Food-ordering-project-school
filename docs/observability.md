@@ -58,11 +58,7 @@ Alertmanager sends grouped firing and resolved alerts to the deployment-only
 API 5xx rate, API p95 latency, stale or dead outbox events, task failures, and
 LLM error rate.
 
-Grafana binds only to `GRAFANA_BIND_ADDRESS`, which should be the Dokploy
-host's Tailscale IPv4 address. Operators connect through Tailscale/VPN, then
-open `http://<tailscale-ip>:3000` and sign in with `GRAFANA_ADMIN_USER` and
-`GRAFANA_ADMIN_PASSWORD`. Keep the Grafana password and webhook URL in the
-deployment secret manager.
+Grafana is part of the optional `monitoring` profile and binds only to `GRAFANA_BIND_ADDRESS` (`127.0.0.1` by default, or a Tailscale address). Operators connect through Tailscale, then open Grafana on that address at port 3000 and sign in with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`. Keep the Grafana password and webhook URL in the VPS `.env`, not in git.
 
 Routes use route templates instead of raw paths to prevent unbounded labels. No user, request, order, prompt, or credential value is used as a metric label. Order IDs remain log correlation fields, not metric labels.
 

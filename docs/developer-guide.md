@@ -139,13 +139,15 @@ Containers:
 docker compose build
 docker compose up --detach --wait
 
-# Validate the production image-pull contract without starting it.
+# Validate the production Compose file without starting it.
 BACKEND_IMAGE=ghcr.io/example/hiwkaw-backend:sha-test \
 BACKEND_ENV_FILE=.env \
+MONGO_INITDB_ROOT_USERNAME=example \
+MONGO_INITDB_ROOT_PASSWORD=example \
 docker compose --file compose.prod.yaml config --quiet
 ```
 
-The GitHub Actions workflow runs the same lint, type-check, test, frontend-build, and container-startup boundaries. Pull requests stop there. `main`, SemVer-tag, and manual runs additionally publish an AMD64/ARM64 backend image to GHCR in a parallel job; production must deploy its immutable SHA tag or digest rather than build on the VM.
+The GitHub Actions workflow runs the same lint, type-check, test, frontend-build, and container-startup boundaries. Pull requests stop there. `main`, SemVer-tag, and manual runs additionally publish an AMD64/ARM64 backend image to GHCR in a parallel job. A successful push to `main` on this repository then deploys that immutable digest to the VPS. See `deploy/README.md`.
 
 ## Security invariants
 

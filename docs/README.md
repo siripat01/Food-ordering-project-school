@@ -19,7 +19,7 @@ This directory contains the operational and engineering documentation for the Fo
 - First local run: [Developer Guide — Docker setup](developer-guide.md#docker-setup)
 - Using the application: [User and Role Guide](user-guide.md)
 - Calling the API: [API Guide](api-guide.md)
-- Preparing a deployment: [Operations Runbook](operations-runbook.md)
+- Preparing a deployment: [Operations Runbook](operations-runbook.md) and [VPS self-hosting](../deploy/README.md)
 - Configuring DeepSeek: [LLM Gateway](llm-gateway.md)
 - Running the worker and outbox dispatcher: [Background Jobs and Outbox](background-jobs.md)
 - Responding to the historical MongoDB credential incident: [Credential Incident Runbook](security-incident-response.md)
